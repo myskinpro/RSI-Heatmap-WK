@@ -835,10 +835,10 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
   return (
     <div
       ref={workspaceRef}
-      className="flex-1 flex flex-col bg-bg text-text-main min-h-[calc(100vh-52px)]"
+      className="flex-1 min-h-0 flex flex-col bg-bg text-text-main lg:overflow-hidden"
     >
       {/* TOP BAR — Single row matching the screenshot's exact layout */}
-      <div className="px-4 py-2.5 border-b border-border bg-surface flex flex-wrap items-center justify-between gap-3">
+      <div className="shrink-0 px-4 py-2 border-b border-border bg-surface flex flex-wrap items-center justify-between gap-3">
         {/* Left Zone: Symbol Selector + Flag + Timeframes + Live Price */}
         <div className="flex items-center gap-3 flex-wrap">
           {/* Symbol Dropdown */}
@@ -1215,9 +1215,9 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
       )}
 
       {/* MAIN WORKSPACE: Chart (left/center) + 3-Card Right Sidebar (-30% width -> 220px) */}
-      <div className="flex-1 flex flex-col xl:flex-row xl:items-stretch gap-2.5 p-2.5 min-h-0">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row lg:items-stretch gap-2.5 p-2.5 lg:overflow-hidden">
         {/* LEFT: Interactive Chart Column */}
-        <div className="flex-1 flex flex-col gap-2 min-w-0 min-h-[560px] xl:min-h-[calc(100vh-116px)]">
+        <div className="flex-1 flex flex-col gap-2 min-w-0 min-h-[540px] lg:min-h-0 lg:h-full">
           {/* Replay Playback Bar (only visible when Replay is active) */}
           {replayActive && replayCursor !== null && (
             <div className="bg-surface border border-[#d4b35f]/40 rounded-lg px-3.5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -1316,9 +1316,9 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
         </div>
 
         {/* RIGHT SIDEBAR — 3 Stacked Panels (-30% width: 220px) */}
-        <aside className="w-full xl:w-[220px] shrink-0 flex flex-col gap-2">
+        <aside className="w-full lg:w-[220px] shrink-0 flex flex-col gap-2 lg:h-full lg:min-h-0">
           {/* PANEL 1: SMC ENGINE SETUP SCORE (Compact) */}
-          <div className="bg-surface border border-border rounded-xl p-2.5 flex flex-col gap-2 shrink-0">
+          <div className="bg-surface border border-border rounded-xl p-2 flex flex-col gap-1.5 shrink-0">
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-bold tracking-wider text-text-dim uppercase truncate">
                 SMC Engine Setup
@@ -1437,8 +1437,8 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
             </div>
           </div>
 
-          {/* PANEL 2: LIVE SMC SCANNER (Expanded — All Coins Visible Without Scrollbar) */}
-          <div className="bg-surface border border-border rounded-xl p-2.5 flex flex-col flex-1">
+          {/* PANEL 2: LIVE SMC SCANNER (Expanded to fill available height) */}
+          <div className="bg-surface border border-border rounded-xl p-2 flex flex-col flex-1 min-h-0">
             <div className="flex items-center justify-between mb-1.5 shrink-0">
               <div className="flex items-center gap-1 min-w-0">
                 <span className="text-[10px] font-bold tracking-wider text-text-dim uppercase truncate">
@@ -1504,8 +1504,8 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
               </div>
             </div>
 
-            {/* Scanner Full List (No internal scrollbar) */}
-            <div className="flex-1 space-y-1.5">
+            {/* Scanner List */}
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-1 pr-0.5">
               {scannerLoading && scannerItems.length === 0 ? (
                 <div className="space-y-1 py-1">
                   {Array.from({ length: 12 }).map((_, idx) => (
@@ -1575,7 +1575,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
           </div>
 
           {/* PANEL 3: AUTO LOT / RISK CALCULATOR (Compact) */}
-          <div className="relative bg-surface border border-border rounded-xl p-2.5 flex flex-col gap-1.5 shrink-0">
+          <div className="relative bg-surface border border-border rounded-xl p-2 flex flex-col gap-1.5 shrink-0">
             {/* Account & Trade Idea Popover */}
             {lotSettingsOpen && (
               <>
@@ -1902,7 +1902,7 @@ const ScannerRow: React.FC<ScannerRowProps> = ({ item, active, flagged, onSelect
         ? `${item.symbol}: Preço tocando na Zona de Entrada (${item.direction})`
         : item.symbol
     }
-    className={`w-full px-1.5 py-[2px] rounded flex items-center justify-between text-[10.5px] leading-tight transition-colors cursor-pointer ${
+    className={`w-full px-1.5 py-[1px] rounded flex items-center justify-between text-[10px] leading-[15px] transition-colors cursor-pointer ${
       active
         ? 'bg-surface-light text-white ring-1 ring-border'
         : item.inEntryZone

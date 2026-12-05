@@ -27,8 +27,12 @@ export default function App() {
     }`;
 
   return (
-    <div className="min-h-screen bg-bg text-text-main font-sans flex flex-col">
-      <div className="flex gap-6 px-6 pt-6 pb-2 border-b border-border/50 overflow-x-auto">
+    <div
+      className={`bg-bg text-text-main font-sans flex flex-col ${
+        activeTab === 'charts' ? 'min-h-screen lg:h-screen lg:overflow-hidden' : 'min-h-screen'
+      }`}
+    >
+      <div className="shrink-0 flex gap-6 px-6 pt-6 pb-2 border-b border-border/50 overflow-x-auto">
         <button onClick={() => setActiveTab('charts')} className={tabClass('charts')}>
           CHARTS
         </button>

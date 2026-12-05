@@ -264,7 +264,7 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
         for (const entry of entries) {
           const w = Math.max(300, Math.floor(entry.contentRect.width));
           const h = Math.max(260, Math.floor(entry.contentRect.height));
-          setSize({ width: w, height: h });
+          setSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
         }
       });
       obs.observe(el);
@@ -2377,7 +2377,7 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
     ];
 
     return (
-      <div className="relative flex-1 w-full h-full min-h-[480px] bg-[#0a0b0e] rounded-xl border border-border overflow-hidden select-none flex flex-row">
+      <div className="relative flex-1 w-full min-h-[480px] lg:min-h-0 bg-[#0a0b0e] rounded-xl border border-border overflow-hidden select-none flex flex-row">
         {/* Left Vertical Drawing Toolbar Rail */}
         <aside className="w-11 shrink-0 h-full bg-surface/95 border-r border-border flex flex-col items-center py-2 px-1 gap-1 z-20 overflow-y-auto">
           <div className="flex flex-col items-center gap-0.5 w-full">
@@ -2468,7 +2468,7 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
         </aside>
 
         {/* Chart Area (OHLCV Header + Canvas + Overlays) */}
-        <div className="relative flex-1 min-w-0 h-full flex flex-col">
+        <div className="relative flex-1 min-w-0 min-h-0 flex flex-col">
           {/* Top-left subtle OHLCV bar */}
           {hoveredCandle && (
             <div className="absolute top-3 left-3.5 z-10 pointer-events-none flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums bg-[#0a0b0e]/80 backdrop-blur-xs px-2.5 py-1 rounded border border-border/60">
@@ -2510,7 +2510,7 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
           )}
 
           {/* Main Canvas Container */}
-          <div ref={containerRef} className="flex-1 w-full h-full relative">
+          <div ref={containerRef} className="flex-1 w-full min-h-0 relative overflow-hidden">
             <canvas
               ref={canvasRef}
               onWheel={handleWheel}
@@ -2523,7 +2523,7 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
                 setHoverState((s) => ({ ...s, inside: false }));
               }}
               onDoubleClick={handleDoubleClick}
-              className={`block w-full h-full ${
+              className={`absolute inset-0 block w-full h-full ${
                 replayPickMode
                   ? 'cursor-col-resize'
                   : activeTool !== 'select' || (measurement && !measurement.locked)
