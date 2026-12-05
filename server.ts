@@ -7,6 +7,7 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+import { analyzeSMC, getHtfConfig, type Candle } from './src/utils/smcEngine';
 
 dotenv.config();
 
@@ -797,6 +798,194 @@ app.get('/api/binance-pnl', async (req, res) => {
 
     console.error("Binance API error:", error.response?.data || error.message);
     res.status(500).json({ error: error.response?.data?.msg || 'Failed to fetch Binance data' });
+  }
+});
+
+// ==========================================
+// CUSTOM CHARTS & SMC ENGINE SCANNER ROUTES
+// ==========================================
+const ALLOWED_CHART_INTERVALS = new Set(['1m', '5m', '15m', '30m', '1h', '4h', '1d']);
+
+const CHART_WATCHLIST: Array<{ symbol: string; base: string; name: string }> = [
+  { symbol: 'BTCUSDT', base: 'BTC', name: 'Bitcoin / Tether' },
+  { symbol: 'ETHUSDT', base: 'ETH', name: 'Ethereum / Tether' },
+  { symbol: 'SOLUSDT', base: 'SOL', name: 'Solana / Tether' },
+  { symbol: 'BNBUSDT', base: 'BNB', name: 'BNB / Tether' },
+  { symbol: 'XRPUSDT', base: 'XRP', name: 'XRP / Tether' },
+  { symbol: 'ADAUSDT', base: 'ADA', name: 'Cardano / Tether' },
+  { symbol: 'DOGEUSDT', base: 'DOGE', name: 'Dogecoin / Tether' },
+  { symbol: 'AVAXUSDT', base: 'AVAX', name: 'Avalanche / Tether' },
+  { symbol: 'LINKUSDT', base: 'LINK', name: 'Chainlink / Tether' },
+  { symbol: 'SUIUSDT', base: 'SUI', name: 'Sui / Tether' },
+  { symbol: 'NEARUSDT', base: 'NEAR', name: 'NEAR Protocol / Tether' },
+  { symbol: 'DOTUSDT', base: 'DOT', name: 'Polkadot / Tether' },
+  { symbol: 'APTUSDT', base: 'APT', name: 'Aptos / Tether' },
+  { symbol: 'ARBUSDT', base: 'ARB', name: 'Arbitrum / Tether' },
+  { symbol: 'OPUSDT', base: 'OP', name: 'Optimism / Tether' },
+  { symbol: 'INJUSDT', base: 'INJ', name: 'Injective / Tether' },
+  { symbol: 'AAVEUSDT', base: 'AAVE', name: 'Aave / Tether' },
+  { symbol: 'UNIUSDT', base: 'UNI', name: 'Uniswap / Tether' },
+  { symbol: 'LTCUSDT', base: 'LTC', name: 'Litecoin / Tether' },
+  { symbol: 'BCHUSDT', base: 'BCH', name: 'Bitcoin Cash / Tether' },
+  { symbol: 'ATOMUSDT', base: 'ATOM', name: 'Cosmos / Tether' },
+  { symbol: 'RENDERUSDT', base: 'RENDER', name: 'Render / Tether' },
+  { symbol: 'FILUSDT', base: 'FIL', name: 'Filecoin / Tether' },
+  { symbol: 'TIAUSDT', base: 'TIA', name: 'Celestia / Tether' },
+  { symbol: 'HBARUSDT', base: 'HBAR', name: 'Hedera / Tether' },
+  { symbol: 'ZECUSDT', base: 'ZEC', name: 'Zcash / Tether' },
+  { symbol: 'SEIUSDT', base: 'SEI', name: 'Sei / Tether' },
+  { symbol: 'ZROUSDT', base: 'ZRO', name: 'LayerZero / Tether' },
+  { symbol: 'ALGOUSDT', base: 'ALGO', name: 'Algorand / Tether' },
+  { symbol: 'HYPERUSDT', base: 'HYPER', name: 'Hyperlane / Tether' },
+  { symbol: 'MORPHOUSDT', base: 'MORPHO', name: 'Morpho / Tether' },
+  { symbol: 'JUPUSDT', base: 'JUP', name: 'Jupiter / Tether' },
+  { symbol: 'ICPUSDT', base: 'ICP', name: 'Internet Computer / Tether' },
+  { symbol: 'ONDOUSDT', base: 'ONDO', name: 'Ondo / Tether' },
+  { symbol: 'ENAUSDT', base: 'ENA', name: 'Ethena / Tether' },
+];
+
+function mapBinanceKlines(raw: any[]): Candle[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((k: any) => ({
+      time: Math.floor(Number(k[0]) / 1000),
+      open: parseFloat(k[1]),
+      high: parseFloat(k[2]),
+      low: parseFloat(k[3]),
+      close: parseFloat(k[4]),
+      volume: parseFloat(k[5]),
+    }))
+    .filter((c) => Number.isFinite(c.open) && Number.isFinite(c.close));
+}
+
+async function fetchBinanceChartCandles(symbol: string, interval: string, limit: number): Promise<Candle[]> {
+  const res = await axios.get('https://data-api.binance.vision/api/v3/klines', {
+    params: { symbol, interval, limit },
+    timeout: 8000,
+  });
+  return mapBinanceKlines(res.data);
+}
+
+app.get('/api/chart/klines', async (req, res) => {
+  try {
+    const rawSymbol = ((req.query.symbol as string) || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const symbol = rawSymbol.endsWith('USDT') ? rawSymbol : `${rawSymbol}USDT`;
+    const rawInterval = (req.query.interval as string) || '1h';
+    const interval = ALLOWED_CHART_INTERVALS.has(rawInterval) ? rawInterval : '1h';
+    const limit = Math.min(500, Math.max(60, parseInt(req.query.limit as string, 10) || 260));
+
+    const cacheKey = `chart-klines-${symbol}-${interval}-${limit}`;
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    const { htfInterval, htfLabel } = getHtfConfig(interval);
+
+    const [candles, htfCandles] = await Promise.all([
+      fetchBinanceChartCandles(symbol, interval, limit),
+      fetchBinanceChartCandles(symbol, htfInterval, 60).catch(() => [] as Candle[]),
+    ]);
+
+    if (candles.length === 0) {
+      return res.status(404).json({ error: `Par ${symbol} não encontrado na Binance.` });
+    }
+
+    const payload = {
+      symbol,
+      interval,
+      htfInterval,
+      htfLabel,
+      candles,
+      htfCandles,
+      updatedAt: Date.now(),
+    };
+
+    cache.set(cacheKey, payload, interval === '1m' ? 5 : 12);
+    return res.json(payload);
+  } catch (error: any) {
+    console.error('Chart klines error:', error.message);
+    return res.status(500).json({ error: 'Falha ao carregar velas do gráfico.' });
+  }
+});
+
+app.get('/api/chart/scanner', async (req, res) => {
+  try {
+    const rawInterval = (req.query.interval as string) || '1h';
+    const interval = ALLOWED_CHART_INTERVALS.has(rawInterval) ? rawInterval : '1h';
+    const rawFib1 = parseFloat(String(req.query.fib1 ?? '0.67'));
+    const rawFib2 = parseFloat(String(req.query.fib2 ?? '0.75'));
+    const fib1 = Number.isFinite(rawFib1) ? Math.max(0.1, Math.min(0.95, rawFib1)) : 0.67;
+    const fib2 = Number.isFinite(rawFib2) ? Math.max(0.1, Math.min(0.95, rawFib2)) : 0.75;
+
+    const cacheKey = `chart-scanner-${interval}-${fib1.toFixed(3)}-${fib2.toFixed(3)}`;
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    const { htfInterval, htfLabel } = getHtfConfig(interval);
+    const items: any[] = [];
+    const batchSize = 8;
+
+    for (let i = 0; i < CHART_WATCHLIST.length; i += batchSize) {
+      const batch = CHART_WATCHLIST.slice(i, i + batchSize);
+      const batchResults = await Promise.all(
+        batch.map(async (pair) => {
+          try {
+            const [candles, htfCandles] = await Promise.all([
+              fetchBinanceChartCandles(pair.symbol, interval, 150),
+              fetchBinanceChartCandles(pair.symbol, htfInterval, 40).catch(() => [] as Candle[]),
+            ]);
+            if (candles.length < 25) return null;
+
+            const analysis = analyzeSMC(candles, htfCandles, htfLabel, fib1, fib2);
+            const latest = candles[candles.length - 1];
+            const prev = candles[Math.max(0, candles.length - 2)];
+            const changePct = prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0;
+
+            return {
+              symbol: pair.symbol,
+              base: pair.base,
+              name: pair.name,
+              price: latest.close,
+              changePct: Number(changePct.toFixed(2)),
+              direction: analysis.direction,
+              score: analysis.score,
+              pocAligned: analysis.checklist.pocAligned,
+              inEntryZone: analysis.inEntryZone,
+              htfZone: analysis.htfZone,
+              htfBadge: analysis.htfBadge,
+              stopPercent: analysis.stopPercent,
+              riskReward: analysis.riskReward,
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+      items.push(...batchResults.filter(Boolean));
+    }
+
+    items.sort((a, b) => {
+      if (a.inEntryZone !== b.inEntryZone) return a.inEntryZone ? -1 : 1;
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.pocAligned !== b.pocAligned) return a.pocAligned ? -1 : 1;
+      return a.symbol.localeCompare(b.symbol);
+    });
+
+    const payload = {
+      interval,
+      htfLabel,
+      updatedAt: Date.now(),
+      items,
+    };
+
+    cache.set(cacheKey, payload, 30);
+    return res.json(payload);
+  } catch (error: any) {
+    console.error('Chart scanner error:', error.message);
+    return res.status(500).json({ error: 'Falha ao executar o scanner SMC.' });
   }
 });
 
