@@ -23,6 +23,7 @@ import {
   Maximize2,
 } from 'lucide-react';
 import type { Candle, SmcAnalysis } from '../utils/smcEngine';
+import { compressCanvasSnapshot } from '../utils/chartSnapshot';
 
 export type DrawingTool =
   | 'select'
@@ -63,6 +64,7 @@ export interface SmcVisibility {
 export interface TradingChartHandle {
   exportPng: () => void;
   resetView: () => void;
+  captureSnapshot: () => string | null;
 }
 
 interface TradingChartCanvasProps {
@@ -92,16 +94,22 @@ export function formatChartPrice(price: number): string {
   return price.toFixed(6);
 }
 
+const CHART_UTC_OFFSET_SEC = -3 * 3600; // UTC-3 (Horário de Brasília)
+
 function formatAxisTime(unixSec: number, interval: string): string {
-  const d = new Date(unixSec * 1000);
+  if (interval === '1d') {
+    const dUtc = new Date(unixSec * 1000);
+    const day = String(dUtc.getUTCDate()).padStart(2, '0');
+    const month = dUtc.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' });
+    return `${day} ${month}`;
+  }
+
+  const d = new Date((unixSec + CHART_UTC_OFFSET_SEC) * 1000);
   const day = String(d.getUTCDate()).padStart(2, '0');
   const month = d.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' });
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mm = String(d.getUTCMinutes()).padStart(2, '0');
 
-  if (interval === '1d') {
-    return `${day} ${month}`;
-  }
   if (d.getUTCHours() === 0 && d.getUTCMinutes() === 0) {
     return `${day} ${month}`;
   }
@@ -109,7 +117,7 @@ function formatAxisTime(unixSec: number, interval: string): string {
 }
 
 function formatCrosshairTime(unixSec: number): string {
-  const d = new Date(unixSec * 1000);
+  const d = new Date((unixSec + CHART_UTC_OFFSET_SEC) * 1000);
   const day = String(d.getUTCDate()).padStart(2, '0');
   const month = d.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' });
   const hh = String(d.getUTCHours()).padStart(2, '0');
@@ -470,6 +478,11 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
           a.click();
         },
         resetView: handleResetView,
+        captureSnapshot: () => {
+          const canvas = canvasRef.current;
+          if (!canvas) return null;
+          return compressCanvasSnapshot(canvas, 860);
+        },
       }),
       [symbol, interval, handleResetView]
     );
@@ -2538,12 +2551,12 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
         }
       }
 
-      // UTC label bottom-right
+      // UTC-3 label bottom-right
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillStyle = '#737988';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('UTC', chartWidth + PRICE_AXIS_WIDTH / 2, timeAxisTop + TIME_AXIS_HEIGHT / 2);
+      ctx.fillText('UTC-3', chartWidth + PRICE_AXIS_WIDTH / 2, timeAxisTop + TIME_AXIS_HEIGHT / 2);
     }, [
       analysis,
       candlePalette,

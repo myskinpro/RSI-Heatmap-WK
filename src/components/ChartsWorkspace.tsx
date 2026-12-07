@@ -25,7 +25,12 @@ import {
   analyzeSMC,
   getHtfConfig,
   type Candle,
+  type SmcAnalysis,
 } from '../utils/smcEngine';
+import {
+  renderSmcChartSnapshot,
+  saveTradeJournalRecordsSafe,
+} from '../utils/chartSnapshot';
 import {
   TradingChartCanvas,
   formatChartPrice,
@@ -201,7 +206,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
   // Scanner state
   const [scannerItems, setScannerItems] = useState<ScannerItem[]>([]);
   const [scannerLoading, setScannerLoading] = useState(true);
-  const [scannerMinScore, setScannerMinScore] = useState<0 | 75>(0);
+  const [scannerMinScore, setScannerMinScore] = useState<0 | 100>(100);
   const [scannerOnlyEntryZone, setScannerOnlyEntryZone] = useState(false);
 
   // Entry Zone touch alert (sound + toast + automatic journal logging)
@@ -392,10 +397,16 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
 
   // Journal Quick Modal
   const [journalModalOpen, setJournalModalOpen] = useState(false);
-  const [journalResult, setJournalResult] = useState<'Win' | 'Loss' | 'Breakeven'>('Win');
+  const [journalResult, setJournalResult] = useState<'Win' | 'Loss' | 'Breakeven' | 'Open'>('Open');
   const [journalPnl, setJournalPnl] = useState('');
   const [journalNotes, setJournalNotes] = useState('');
+  const [journalSnapshot, setJournalSnapshot] = useState<string | null>(null);
   const [journalSavedToast, setJournalSavedToast] = useState(false);
+
+  // Cache latest scanner candle + SMC analysis per symbol for offscreen chart snapshots
+  const scannerDataMapRef = useRef<Map<string, { candles: Candle[]; analysis: SmcAnalysis }>>(
+    new Map()
+  );
 
   // Fullscreen state
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -492,6 +503,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
                 if (pairCandles.length < 25) return null;
 
                 const smc = analyzeSMC(pairCandles, pairHtf, htfLabel, fibLevel1, fibLevel2);
+                scannerDataMapRef.current.set(pair.symbol, { candles: pairCandles, analysis: smc });
                 const latest = pairCandles[pairCandles.length - 1];
                 const prev = pairCandles[Math.max(0, pairCandles.length - 2)];
                 const changePct =
@@ -836,9 +848,8 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Open Quick Journal modal prefilled with SMC Engine PRO data
+  // Open Quick Journal modal prefilled with SMC Engine PRO data + live chart snapshot
   const openJournalModal = () => {
-    const rrLabel = `${analysis.riskReward.toFixed(1)}x1`;
     const autoNote = `SMC Score ${analysis.score}/100${analysis.checklist.pocAligned ? ' + POC Bonus' : ''} | ${analysis.htfBadge} | Entrada: ${formatChartPrice(analysis.suggestedEntry)} | Stop: ${formatChartPrice(analysis.suggestedStop)} (${effectiveStopPct.toFixed(2)}%) | Alvo: ${formatChartPrice(analysis.suggestedTarget)} | Posição: ${positionUnits.toFixed(4)} ${activePairInfo.base} ($${positionNotionalUsdt.toFixed(0)} USDT) | Risco: $${riskUsdt} USDT`;
     setJournalNotes(autoNote);
     setJournalPnl(
@@ -848,6 +859,16 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
           ? (-riskUsdt).toFixed(2)
           : '0'
     );
+    const liveShot =
+      chartRef.current?.captureSnapshot() ||
+      renderSmcChartSnapshot({
+        symbol,
+        interval,
+        candles: visibleCandles,
+        analysis,
+        palette: candlePalette,
+      });
+    setJournalSnapshot(liveShot);
     setJournalModalOpen(true);
   };
 
@@ -856,25 +877,34 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     try {
       const saved = localStorage.getItem('tradeJournalRecords');
       const existing = saved ? JSON.parse(saved) : [];
-      const today = new Date().toISOString().split('T')[0];
+      const now = Date.now();
+      const localDateTime = getLocalIsoDateTime();
 
       const newRecord = {
-        id: Date.now().toString(),
-        date: today,
+        id: now.toString(),
+        date: localDateTime,
+        openedAt: now,
         pair: symbol,
         direction: analysis.direction === 'BUY' ? 'Long' : 'Short',
         strategy: 'SMC Engine PRO',
         timeframe: mapIntervalToJournalTf(interval),
         riskReward: `${analysis.riskReward.toFixed(1)}x1`,
         result: journalResult,
-        pnl: parseFloat(journalPnl) || 0,
+        pnl: journalResult === 'Open' ? 0 : parseFloat(journalPnl) || 0,
+        entryPrice: analysis.suggestedEntry,
+        stopPrice: analysis.suggestedStop,
+        targetPrice: analysis.suggestedTarget,
+        suggestedWinPnl: Number((riskUsdt * analysis.riskReward).toFixed(2)),
+        suggestedLossPnl: Number((-riskUsdt).toFixed(2)),
         notes: journalNotes,
+        chartImage: journalSnapshot || undefined,
       };
 
       const updated = [newRecord, ...existing].sort(
         (a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime()
       );
-      localStorage.setItem('tradeJournalRecords', JSON.stringify(updated));
+      saveTradeJournalRecordsSafe(updated);
+      window.dispatchEvent(new Event('tradeJournalUpdated'));
       setJournalModalOpen(false);
       setJournalSavedToast(true);
       window.setTimeout(() => setJournalSavedToast(false), 3500);
@@ -915,7 +945,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     );
   }, [scannerItems, symbol, replayActive, candles.length, latestPrice, analysis]);
 
-  // Automatically record Entry Zone alerted trades into Trade Journal (with smart deduplication)
+  // Automatically record Entry Zone alerted trades into Trade Journal (strict no-duplicate across timeframes & open trades)
   const autoLogEntryZoneTrades = useCallback(
     (zoneItems: ScannerItem[]): Set<string> => {
       const loggedSymbols = new Set<string>();
@@ -936,20 +966,41 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
           }
         }
 
+        // Strict guard 1: never log a pair if it ALREADY has an Open trade in the journal (any timeframe/direction)
+        const openPairs = new Set<string>(
+          existingRecords
+            .filter((r) => r && r.result === 'Open' && r.pair)
+            .map((r) => String(r.pair).toUpperCase())
+        );
+
+        // Strict guard 2: never duplicate an existing setup key across timeframes
         const existingAlertKeys = new Set<string>(
           existingRecords.map((r) => r?.autoAlertKey).filter(Boolean)
         );
+
         const newRecords: any[] = [];
         const localDateTime = getLocalIsoDateTime();
         const tfLabel = mapIntervalToJournalTf(interval);
-        const cooldownMs = 2 * 60 * 60 * 1000; // Avoid duplicate logs on same pair/tf/direction within 2h
+        const cooldownMs = 2 * 60 * 60 * 1000; // Cross-timeframe cooldown for same pair + direction
 
         for (const item of zoneItems) {
+          // Rule: only auto-log setups with 100/100 score + POC Aligned
+          if (item.score < 100 || !item.pocAligned) {
+            continue;
+          }
+
+          const pairUpper = item.symbol.toUpperCase();
+          if (openPairs.has(pairUpper)) {
+            continue;
+          }
+
           const entry = item.suggestedEntry && item.suggestedEntry > 0 ? item.suggestedEntry : item.price;
           const stop = item.suggestedStop && item.suggestedStop > 0 ? item.suggestedStop : 0;
           const target = item.suggestedTarget && item.suggestedTarget > 0 ? item.suggestedTarget : 0;
-          const setupKey = `${item.symbol}|${interval}|${item.direction}|${formatChartPrice(entry)}|${formatChartPrice(stop)}`;
-          const cooldownKey = `cd|${item.symbol}|${interval}|${item.direction}`;
+
+          // Timeframe-agnostic keys so switching timeframes never duplicates the same pair/setup
+          const setupKey = `${pairUpper}|${item.direction}|${formatChartPrice(entry)}|${formatChartPrice(stop)}`;
+          const cooldownKey = `cd|${pairUpper}|${item.direction}`;
 
           if (
             existingAlertKeys.has(setupKey) ||
@@ -978,23 +1029,55 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
             `Risco: ${riskUsdt} ${accountCurrency}`,
           ].filter(Boolean);
 
+          let chartImage: string | undefined;
+          if (pairUpper === symbol.toUpperCase()) {
+            chartImage =
+              chartRef.current?.captureSnapshot() ||
+              renderSmcChartSnapshot({
+                symbol: pairUpper,
+                interval,
+                candles: visibleCandles,
+                analysis,
+                palette: candlePalette,
+              }) ||
+              undefined;
+          } else {
+            const cachedSnapData = scannerDataMapRef.current.get(pairUpper);
+            if (cachedSnapData) {
+              chartImage =
+                renderSmcChartSnapshot({
+                  symbol: pairUpper,
+                  interval,
+                  candles: cachedSnapData.candles,
+                  analysis: cachedSnapData.analysis,
+                  palette: candlePalette,
+                }) || undefined;
+            }
+          }
+
           newRecords.push({
-            id: `auto_${now}_${item.symbol}`,
+            id: `auto_${now}_${pairUpper}`,
             date: localDateTime,
-            pair: item.symbol,
+            openedAt: now,
+            pair: pairUpper,
             direction: item.direction === 'BUY' ? 'Long' : 'Short',
             strategy: 'SMC Engine PRO',
             timeframe: tfLabel,
             riskReward: `${rr.toFixed(1)}x1`,
             result: 'Open',
             pnl: 0,
+            entryPrice: entry,
+            stopPrice: stop,
+            targetPrice: target,
             notes: noteParts.join(' | '),
+            chartImage,
             autoLogged: true,
             autoAlertKey: setupKey,
             suggestedWinPnl,
             suggestedLossPnl,
           });
 
+          openPairs.add(pairUpper);
           loggedKeys[setupKey] = now;
           loggedKeys[cooldownKey] = now;
           existingAlertKeys.add(setupKey);
@@ -1005,7 +1088,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
           const updated = [...newRecords, ...existingRecords].sort(
             (a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime()
           );
-          localStorage.setItem('tradeJournalRecords', JSON.stringify(updated));
+          saveTradeJournalRecordsSafe(updated);
           localStorage.setItem('smcAutoJournalKeys', JSON.stringify(loggedKeys));
           window.dispatchEvent(new Event('tradeJournalUpdated'));
         }
@@ -1015,7 +1098,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
 
       return loggedSymbols;
     },
-    [accountCurrency, interval, riskUsdt]
+    [accountCurrency, analysis, candlePalette, interval, riskUsdt, symbol, visibleCandles]
   );
 
   // Trigger soft audio + toast alert + auto-journal log when coins touch the Entry Zone
@@ -1092,8 +1175,8 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     };
   }, []);
 
-  // Split scanner into Flagged and Scanned (with optional 75+ and 🎯 Entry Zone filters)
-  const { flaggedList, scannedList, count75Plus, countInEntryZone } = useMemo(() => {
+  // Split scanner into Flagged and Scanned (with optional 100% and 🎯 Entry Zone filters)
+  const { flaggedList, scannedList, count100, countInEntryZone } = useMemo(() => {
     const filtered = liveScannerItems.filter((item) => {
       if (item.score < scannerMinScore) return false;
       if (scannerOnlyEntryZone && !item.inEntryZone) return false;
@@ -1101,12 +1184,12 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     });
     const flagged = filtered.filter((item) => flaggedSymbols.includes(item.symbol));
     const scanned = filtered.filter((item) => !flaggedSymbols.includes(item.symbol));
-    const highCount = liveScannerItems.filter((item) => item.score >= 75).length;
+    const perfectCount = liveScannerItems.filter((item) => item.score >= 100).length;
     const entryCount = liveScannerItems.filter((item) => item.inEntryZone).length;
     return {
       flaggedList: flagged,
       scannedList: scanned,
-      count75Plus: highCount,
+      count100: perfectCount,
       countInEntryZone: entryCount,
     };
   }, [liveScannerItems, flaggedSymbols, scannerMinScore, scannerOnlyEntryZone]);
@@ -1765,23 +1848,23 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
                 </button>
                 <button
                   type="button"
-                  onClick={() => setScannerMinScore((s) => (s === 0 ? 75 : 0))}
+                  onClick={() => setScannerMinScore((s) => (s === 0 ? 100 : 0))}
                   className={`text-[9.5px] font-mono font-semibold px-1 py-0.5 rounded border transition-colors cursor-pointer ${
-                    scannerMinScore === 75
+                    scannerMinScore === 100
                       ? 'bg-[#10b981]/15 border-[#10b981]/40 text-[#10b981]'
                       : 'bg-bg border-border text-text-dim hover:text-white'
                   }`}
-                  title="Filtrar apenas setups 75+"
+                  title="Filtrar apenas setups 100%"
                 >
-                  75+
+                  100%
                 </button>
                 <button
                   type="button"
                   onClick={() => setAutoJournalEnabled((v) => !v)}
                   title={
                     autoJournalEnabled
-                      ? 'Registro automático no Diário (Zona de Entrada): ON (clique para desativar)'
-                      : 'Registro automático no Diário (Zona de Entrada): OFF (clique para ativar)'
+                      ? 'Registro automático no Diário (Zona de Entrada · 100 + POC Aligned): ON'
+                      : 'Registro automático no Diário (Zona de Entrada · 100 + POC Aligned): OFF'
                   }
                   className={`p-0.5 rounded transition-colors cursor-pointer ${
                     autoJournalEnabled
@@ -1876,7 +1959,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
                       <div className="py-4 text-center text-[11px] text-text-dim">
                         {scannerOnlyEntryZone
                           ? 'Nenhuma moeda na Zona de Entrada agora.'
-                          : `Nenhum ativo com score ${scannerMinScore}+.`}
+                          : `Nenhum ativo com score ${scannerMinScore}%.`}
                       </div>
                     )}
                   </div>
@@ -1887,7 +1970,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
             {/* Scanner Footer */}
             <div className="pt-1.5 mt-1.5 border-t border-border/60 flex items-center justify-between text-[9.5px] font-mono text-text-dim shrink-0">
               <span>
-                {liveScannerItems.length} pares · 🎯 {countInEntryZone} · 75+: {count75Plus}
+                {liveScannerItems.length} pares · 🎯 {countInEntryZone} · 100%: {count100}
               </span>
               <span className="text-[#10b981]">live</span>
             </div>
@@ -2098,13 +2181,31 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
                 </div>
               </div>
 
+              {journalSnapshot && (
+                <div className="relative rounded-lg overflow-hidden border border-border bg-bg">
+                  <img
+                    src={journalSnapshot}
+                    alt={`Captura do gráfico ${symbol}`}
+                    className="w-full h-36 object-cover block"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setJournalSnapshot(null)}
+                    title="Remover imagem"
+                    className="absolute top-1.5 right-1.5 p-1 rounded bg-black/70 text-text-dim hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-[11px] text-text-dim block mb-1">Resultado</label>
                   <select
                     value={journalResult}
                     onChange={(e) => {
-                      const val = e.target.value as 'Win' | 'Loss' | 'Breakeven';
+                      const val = e.target.value as 'Win' | 'Loss' | 'Breakeven' | 'Open';
                       setJournalResult(val);
                       if (val === 'Win') setJournalPnl((riskUsdt * analysis.riskReward).toFixed(2));
                       else if (val === 'Loss') setJournalPnl((-riskUsdt).toFixed(2));
@@ -2112,6 +2213,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
                     }}
                     className="w-full bg-bg border border-border rounded-lg px-2.5 py-2 text-white outline-none focus:border-accent"
                   >
+                    <option value="Open">Em Aberto (Monitor TP/SL)</option>
                     <option value="Win">Win</option>
                     <option value="Loss">Loss</option>
                     <option value="Breakeven">Breakeven</option>

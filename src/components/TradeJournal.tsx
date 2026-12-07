@@ -1,10 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { Trash2, Plus } from 'lucide-react';
+import { Trash2, Plus, RefreshCw, Image as ImageIcon, X, Download } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts';
+import { checkAndAutoCloseOpenTrades } from '../utils/autoTradeMonitor';
+import { saveTradeJournalRecordsSafe } from '../utils/chartSnapshot';
 
 interface TradeRecord {
   id: string;
   date: string;
+  openedAt?: number;
+  closedAt?: number;
   pair: string;
   direction: 'Long' | 'Short';
   strategy: string;
@@ -13,7 +17,12 @@ interface TradeRecord {
   result: 'Win' | 'Loss' | 'Breakeven' | 'Open';
   pnl: number;
   notes: string;
+  entryPrice?: number;
+  stopPrice?: number;
+  targetPrice?: number;
+  chartImage?: string;
   autoLogged?: boolean;
+  autoClosed?: boolean;
   autoAlertKey?: string;
   suggestedWinPnl?: number;
   suggestedLossPnl?: number;
@@ -37,6 +46,15 @@ const TradeJournal: React.FC = () => {
   const [closingId, setClosingId] = useState<string | null>(null);
   const [closingPnlInput, setClosingPnlInput] = useState('');
   const [closingResultInput, setClosingResultInput] = useState<'Win' | 'Loss' | 'Breakeven'>('Win');
+  const [lightboxRecord, setLightboxRecord] = useState<TradeRecord | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxRecord(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     const loadRecords = () => {
@@ -50,6 +68,7 @@ const TradeJournal: React.FC = () => {
       }
     };
     loadRecords();
+    checkAndAutoCloseOpenTrades();
     window.addEventListener('tradeJournalUpdated', loadRecords);
     window.addEventListener('storage', loadRecords);
     return () => {
@@ -58,9 +77,19 @@ const TradeJournal: React.FC = () => {
     };
   }, []);
 
+  const [checkingOpen, setCheckingOpen] = useState(false);
+  const handleManualCheckOpen = async () => {
+    setCheckingOpen(true);
+    try {
+      await checkAndAutoCloseOpenTrades();
+    } finally {
+      setCheckingOpen(false);
+    }
+  };
+
   const saveRecords = (newRecords: TradeRecord[]) => {
     setRecords(newRecords);
-    localStorage.setItem('tradeJournalRecords', JSON.stringify(newRecords));
+    saveTradeJournalRecordsSafe(newRecords);
   };
 
   const handleAdd = (e: React.FormEvent) => {
@@ -442,7 +471,21 @@ const TradeJournal: React.FC = () => {
         {/* Histórico */}
         <div className="lg:col-span-2 bg-surface border border-border p-5 rounded-xl shadow flex flex-col">
           <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
-            <h3 className="text-text-main font-semibold">Histórico de Operações</h3>
+            <div className="flex items-center gap-2.5">
+              <h3 className="text-text-main font-semibold">Histórico de Operações</h3>
+              {openCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleManualCheckOpen}
+                  disabled={checkingOpen}
+                  title="Verificar agora se alguma operação aberta atingiu Stop ou Alvo"
+                  className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-md bg-[#d4b35f]/15 border border-[#d4b35f]/35 text-[#e5c87b] hover:bg-[#d4b35f]/25 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw size={11} className={checkingOpen ? 'animate-spin' : ''} />
+                  <span>Monitor TP/SL ativo</span>
+                </button>
+              )}
+            </div>
             <div className="flex items-center gap-2">
               <div className="flex items-center bg-surface-light border border-border rounded-lg p-0.5 text-xs">
                 {(
@@ -593,7 +636,9 @@ const TradeJournal: React.FC = () => {
                             </div>
                           ) : (
                             <>
-                              <span className="text-[11px] text-text-dim">Finalizar resultado:</span>
+                              <span className="text-[11px] text-text-dim">
+                                Fecha automático no Alvo/Stop ou finalize manual:
+                              </span>
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
@@ -627,6 +672,24 @@ const TradeJournal: React.FC = () => {
                           {record.notes}
                         </div>
                       )}
+
+                      {record.chartImage && (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxRecord(record)}
+                          className="relative mt-2.5 rounded-lg overflow-hidden border border-border hover:border-accent/70 transition-colors text-left group/img cursor-pointer bg-[#0a0b0e]"
+                        >
+                          <img
+                            src={record.chartImage}
+                            alt={`Gráfico ${record.pair} ${record.timeframe}`}
+                            className="w-full max-h-52 object-cover block"
+                          />
+                          <div className="absolute bottom-2 right-2 px-2 py-1 rounded bg-black/75 border border-border/70 text-[11px] text-white flex items-center gap-1.5 opacity-90 group-hover/img:opacity-100">
+                            <ImageIcon size={12} className="text-[#d4b35f]" />
+                            <span>Ampliar gráfico</span>
+                          </div>
+                        </button>
+                      )}
                     </div>
                   );
                 })
@@ -636,6 +699,68 @@ const TradeJournal: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Lightbox Modal for Chart Screenshot */}
+      {lightboxRecord && lightboxRecord.chartImage && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setLightboxRecord(null)}
+        >
+          <div
+            className="bg-surface border border-border rounded-xl max-w-5xl w-full overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-3">
+              <div className="flex items-center flex-wrap gap-2 text-xs">
+                <span
+                  className={`font-bold px-2 py-0.5 rounded ${
+                    lightboxRecord.direction === 'Long'
+                      ? 'bg-[#10B981]/20 text-[#10B981]'
+                      : 'bg-[#EF4444]/20 text-[#EF4444]'
+                  }`}
+                >
+                  {lightboxRecord.direction}
+                </span>
+                <span className="font-mono font-bold text-white text-sm">{lightboxRecord.pair}</span>
+                <span className="text-text-dim font-mono">{lightboxRecord.timeframe}</span>
+                <span className="text-text-dim">·</span>
+                <span className="text-text-dim font-mono">
+                  {new Date(lightboxRecord.date).toLocaleString('pt-BR')}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={lightboxRecord.chartImage}
+                  download={`${lightboxRecord.pair}_${lightboxRecord.timeframe}_trade.webp`}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-light border border-border text-xs text-text-main hover:text-white transition-colors"
+                >
+                  <Download size={13} />
+                  <span>Baixar</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setLightboxRecord(null)}
+                  className="p-1.5 rounded-lg text-text-dim hover:text-white hover:bg-surface-light cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="bg-[#0a0b0e] p-2 flex items-center justify-center">
+              <img
+                src={lightboxRecord.chartImage}
+                alt={`Captura ${lightboxRecord.pair}`}
+                className="max-h-[78vh] w-auto max-w-full object-contain rounded"
+              />
+            </div>
+            {lightboxRecord.notes && (
+              <div className="px-4 py-2.5 border-t border-border text-xs text-text-dim font-mono">
+                {lightboxRecord.notes}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
