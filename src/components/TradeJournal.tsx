@@ -10,9 +10,13 @@ interface TradeRecord {
   strategy: string;
   timeframe: string;
   riskReward: string;
-  result: 'Win' | 'Loss' | 'Breakeven';
+  result: 'Win' | 'Loss' | 'Breakeven' | 'Open';
   pnl: number;
   notes: string;
+  autoLogged?: boolean;
+  autoAlertKey?: string;
+  suggestedWinPnl?: number;
+  suggestedLossPnl?: number;
 }
 
 const TradeJournal: React.FC = () => {
@@ -24,21 +28,34 @@ const TradeJournal: React.FC = () => {
   const [strategy, setStrategy] = useState('Ret. Fibo 0.786');
   const [timeframe, setTimeframe] = useState('M15');
   const [riskReward, setRiskReward] = useState('2x1');
-  const [result, setResult] = useState<'Win' | 'Loss' | 'Breakeven'>('Win');
+  const [result, setResult] = useState<'Win' | 'Loss' | 'Breakeven' | 'Open'>('Win');
   const [pnl, setPnl] = useState('');
   const [notes, setNotes] = useState('');
 
   const [filterCrypto, setFilterCrypto] = useState('All');
+  const [filterStatus, setFilterStatus] = useState<'All' | 'Open' | 'Closed'>('All');
+  const [closingId, setClosingId] = useState<string | null>(null);
+  const [closingPnlInput, setClosingPnlInput] = useState('');
+  const [closingResultInput, setClosingResultInput] = useState<'Win' | 'Loss' | 'Breakeven'>('Win');
 
   useEffect(() => {
-    const saved = localStorage.getItem('tradeJournalRecords');
-    if (saved) {
-      try {
-        setRecords(JSON.parse(saved));
-      } catch (e) {
-        console.error(e);
+    const loadRecords = () => {
+      const saved = localStorage.getItem('tradeJournalRecords');
+      if (saved) {
+        try {
+          setRecords(JSON.parse(saved));
+        } catch (e) {
+          console.error(e);
+        }
       }
-    }
+    };
+    loadRecords();
+    window.addEventListener('tradeJournalUpdated', loadRecords);
+    window.addEventListener('storage', loadRecords);
+    return () => {
+      window.removeEventListener('tradeJournalUpdated', loadRecords);
+      window.removeEventListener('storage', loadRecords);
+    };
   }, []);
 
   const saveRecords = (newRecords: TradeRecord[]) => {
@@ -77,20 +94,49 @@ const TradeJournal: React.FC = () => {
     saveRecords(newRecords);
   };
 
-  const wins = records.filter(r => r.result === 'Win').length;
-  const losses = records.filter(r => r.result === 'Loss').length;
-  const winRate = records.length > 0 ? (wins / (wins + losses || 1)) * 100 : 0;
-  const totalPnl = records.reduce((acc, r) => acc + r.pnl, 0);
+  const openFinalizeRow = (record: TradeRecord, preset: 'Win' | 'Loss' | 'Breakeven') => {
+    setClosingId(record.id);
+    setClosingResultInput(preset);
+    if (preset === 'Win') {
+      setClosingPnlInput(
+        record.suggestedWinPnl !== undefined ? String(record.suggestedWinPnl) : ''
+      );
+    } else if (preset === 'Loss') {
+      setClosingPnlInput(
+        record.suggestedLossPnl !== undefined ? String(record.suggestedLossPnl) : ''
+      );
+    } else {
+      setClosingPnlInput('0');
+    }
+  };
 
-  const totalProfit = records.filter(r => r.pnl > 0).reduce((acc, r) => acc + r.pnl, 0);
-  const totalLoss = Math.abs(records.filter(r => r.pnl < 0).reduce((acc, r) => acc + r.pnl, 0));
+  const handleConfirmFinalize = (id: string) => {
+    const parsedPnl = parseFloat(closingPnlInput);
+    const finalPnl = Number.isFinite(parsedPnl) ? parsedPnl : 0;
+    const updated = records.map((r) =>
+      r.id === id ? { ...r, result: closingResultInput, pnl: finalPnl } : r
+    );
+    saveRecords(updated);
+    setClosingId(null);
+    setClosingPnlInput('');
+  };
+
+  const closedRecords = records.filter(r => r.result !== 'Open');
+  const openCount = records.filter(r => r.result === 'Open').length;
+  const wins = closedRecords.filter(r => r.result === 'Win').length;
+  const losses = closedRecords.filter(r => r.result === 'Loss').length;
+  const winRate = (wins + losses) > 0 ? (wins / (wins + losses)) * 100 : 0;
+  const totalPnl = closedRecords.reduce((acc, r) => acc + r.pnl, 0);
+
+  const totalProfit = closedRecords.filter(r => r.pnl > 0).reduce((acc, r) => acc + r.pnl, 0);
+  const totalLoss = Math.abs(closedRecords.filter(r => r.pnl < 0).reduce((acc, r) => acc + r.pnl, 0));
   const averageWin = wins > 0 ? totalProfit / wins : 0;
   const averageLoss = losses > 0 ? totalLoss / losses : 0;
   const riskRewardFactor = averageLoss > 0 ? (averageWin / averageLoss) : (averageWin > 0 ? Infinity : 0);
 
   const months = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
   const monthlyData = months.map((month, index) => {
-    const monthRecords = records.filter(r => new Date(r.date).getMonth() === index);
+    const monthRecords = closedRecords.filter(r => new Date(r.date).getMonth() === index);
     const pnl = monthRecords.reduce((acc, r) => acc + r.pnl, 0);
     return { name: month, pnl };
   });
@@ -111,13 +157,14 @@ const TradeJournal: React.FC = () => {
   };
 
   const cryptoPairs = Array.from(new Set(records.map(r => r.pair)));
-  const cryptoData = cryptoPairs.map(pair => {
-    const pairRecords = records.filter(r => r.pair === pair);
+  const closedCryptoPairs = Array.from(new Set(closedRecords.map(r => r.pair)));
+  const cryptoData = closedCryptoPairs.map(pair => {
+    const pairRecords = closedRecords.filter(r => r.pair === pair);
     const pnl = pairRecords.reduce((acc, r) => acc + r.pnl, 0);
     const trades = pairRecords.length;
     const wins = pairRecords.filter(r => r.result === 'Win').length;
     const losses = pairRecords.filter(r => r.result === 'Loss').length;
-    const winRate = trades > 0 ? (wins / (wins + losses || 1)) * 100 : 0;
+    const winRate = (wins + losses) > 0 ? (wins / (wins + losses)) * 100 : 0;
     
     const pairTotalProfit = pairRecords.filter(r => r.pnl > 0).reduce((acc, r) => acc + r.pnl, 0);
     const pairTotalLoss = Math.abs(pairRecords.filter(r => r.pnl < 0).reduce((acc, r) => acc + r.pnl, 0));
@@ -224,7 +271,12 @@ const TradeJournal: React.FC = () => {
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
         <div className="bg-surface border border-border p-4 rounded-xl shadow">
           <div className="text-[11px] uppercase tracking-wider text-text-dim font-semibold mb-1">Total de Trades</div>
-          <div className="text-2xl font-mono font-bold text-white">{records.length}</div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-2xl font-mono font-bold text-white">{closedRecords.length}</span>
+            {openCount > 0 && (
+              <span className="text-xs font-mono text-[#d4b35f]">+{openCount} aberto{openCount > 1 ? 's' : ''}</span>
+            )}
+          </div>
         </div>
         <div className="bg-surface border border-border p-4 rounded-xl shadow">
           <div className="text-[11px] uppercase tracking-wider text-text-dim font-semibold mb-1">Win Rate</div>
@@ -335,6 +387,7 @@ const TradeJournal: React.FC = () => {
                     <option value="M30">M30</option>
                     <option value="1H">1H</option>
                     <option value="4H">4H</option>
+                    <option value="1D">1D</option>
                   </select>
                 </div>
               </div>
@@ -350,6 +403,7 @@ const TradeJournal: React.FC = () => {
                     <option value="Win">Win</option>
                     <option value="Loss">Loss</option>
                     <option value="Breakeven">0x0</option>
+                    <option value="Open">Em Aberto</option>
                   </select>
                 </div>
                 <div>
@@ -387,18 +441,42 @@ const TradeJournal: React.FC = () => {
 
         {/* Histórico */}
         <div className="lg:col-span-2 bg-surface border border-border p-5 rounded-xl shadow flex flex-col">
-          <div className="flex justify-between items-center mb-4">
+          <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
             <h3 className="text-text-main font-semibold">Histórico de Operações</h3>
-            <select
-              value={filterCrypto}
-              onChange={e => setFilterCrypto(e.target.value)}
-              className="bg-surface-light border border-border rounded-lg px-3 py-1.5 text-sm text-text-main focus:outline-none focus:border-accent"
-            >
-              <option value="All">Todos os Pares</option>
-              {cryptoPairs.map(pair => (
-                <option key={pair} value={pair}>{pair}</option>
-              ))}
-            </select>
+            <div className="flex items-center gap-2">
+              <div className="flex items-center bg-surface-light border border-border rounded-lg p-0.5 text-xs">
+                {(
+                  [
+                    ['All', 'Todos'],
+                    ['Open', `🎯 Abertos (${openCount})`],
+                    ['Closed', 'Finalizados'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setFilterStatus(val)}
+                    className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                      filterStatus === val
+                        ? 'bg-accent text-white font-semibold'
+                        : 'text-text-dim hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <select
+                value={filterCrypto}
+                onChange={e => setFilterCrypto(e.target.value)}
+                className="bg-surface-light border border-border rounded-lg px-3 py-1.5 text-sm text-text-main focus:outline-none focus:border-accent"
+              >
+                <option value="All">Todos os Pares</option>
+                {cryptoPairs.map(pair => (
+                  <option key={pair} value={pair}>{pair}</option>
+                ))}
+              </select>
+            </div>
           </div>
           
           <div className="flex-1 overflow-y-auto pr-1">
@@ -406,36 +484,53 @@ const TradeJournal: React.FC = () => {
               <div className="text-sm text-text-dim text-center py-10">Nenhum trade registrado ainda.</div>
             ) : (
               <div className="flex flex-col gap-3">
-                {records.filter(r => filterCrypto === 'All' || r.pair === filterCrypto).length === 0 ? (
-                  <div className="text-sm text-text-dim text-center py-10">Nenhum trade encontrado para {filterCrypto}.</div>
+                {records.filter(r => (filterCrypto === 'All' || r.pair === filterCrypto) && (filterStatus === 'All' || (filterStatus === 'Open' ? r.result === 'Open' : r.result !== 'Open'))).length === 0 ? (
+                  <div className="text-sm text-text-dim text-center py-10">Nenhum trade encontrado para os filtros selecionados.</div>
                 ) : (
                   records
-                    .filter(r => filterCrypto === 'All' || r.pair === filterCrypto)
+                    .filter(r => (filterCrypto === 'All' || r.pair === filterCrypto) && (filterStatus === 'All' || (filterStatus === 'Open' ? r.result === 'Open' : r.result !== 'Open')))
                     .map(record => {
                       const dateObj = new Date(record.date);
                       const formattedDate = dateObj.toLocaleDateString('pt-BR') + ' ' + dateObj.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+                      const isOpen = record.result === 'Open';
                       
                       return (
-                        <div key={record.id} className="flex flex-col p-4 bg-surface-light border border-border/50 rounded-lg group">
-                      <div className="flex justify-between items-start mb-2">
-                        <div className="flex items-center gap-3">
+                        <div
+                          key={record.id}
+                          className={`flex flex-col p-4 bg-surface-light border rounded-lg group ${
+                            isOpen ? 'border-[#d4b35f]/45' : 'border-border/50'
+                          }`}
+                        >
+                      <div className="flex justify-between items-start gap-2 mb-2">
+                        <div className="flex items-center flex-wrap gap-2.5">
                           <span className={`text-xs font-bold px-2 py-1 rounded ${record.direction === 'Long' ? 'bg-[#10B981]/20 text-[#10B981]' : 'bg-[#EF4444]/20 text-[#EF4444]'}`}>
                             {record.direction}
                           </span>
                           <span className="font-bold text-white">{record.pair}</span>
+                          {record.autoLogged && (
+                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-[#d4b35f]/15 text-[#e5c87b] border border-[#d4b35f]/35">
+                              🎯 Auto
+                            </span>
+                          )}
                           <span className="text-xs text-text-dim">{formattedDate}</span>
                         </div>
-                        <div className="flex items-center gap-4">
-                          <span className={`font-mono font-bold ${record.pnl > 0 ? 'text-[#10B981]' : record.pnl < 0 ? 'text-[#EF4444]' : 'text-text-dim'}`}>
-                            {record.pnl > 0 ? '+' : ''}{record.pnl.toFixed(2)} USDT
-                          </span>
-                          <button onClick={() => handleDelete(record.id)} className="text-text-dim hover:text-[#EF4444] transition-colors opacity-0 group-hover:opacity-100">
+                        <div className="flex items-center gap-3 shrink-0">
+                          {isOpen ? (
+                            <span className="text-xs font-mono font-semibold text-[#d4b35f]">
+                              Em Aberto
+                            </span>
+                          ) : (
+                            <span className={`font-mono font-bold ${record.pnl > 0 ? 'text-[#10B981]' : record.pnl < 0 ? 'text-[#EF4444]' : 'text-text-dim'}`}>
+                              {record.pnl > 0 ? '+' : ''}{record.pnl.toFixed(2)} USDT
+                            </span>
+                          )}
+                          <button onClick={() => handleDelete(record.id)} className="text-text-dim hover:text-[#EF4444] transition-colors opacity-70 sm:opacity-0 sm:group-hover:opacity-100 cursor-pointer">
                             <Trash2 size={16} />
                           </button>
                         </div>
                       </div>
                       
-                      <div className="flex gap-2 items-center mb-2">
+                      <div className="flex flex-wrap gap-2 items-center mb-2">
                         <span className="text-xs bg-surface border border-border px-2 py-1 rounded text-text-dim">
                           TF: <span className="text-white">{record.timeframe || '-'}</span>
                         </span>
@@ -445,10 +540,87 @@ const TradeJournal: React.FC = () => {
                         <span className="text-xs bg-surface border border-border px-2 py-1 rounded text-text-dim">
                           Estratégia: <span className="text-white">{record.strategy}</span>
                         </span>
-                        <span className={`text-xs font-medium px-2 py-1 rounded ${record.result === 'Win' ? 'text-[#10B981]' : record.result === 'Loss' ? 'text-[#EF4444]' : 'text-gray-400'}`}>
-                          {record.result}
+                        <span className={`text-xs font-medium px-2 py-1 rounded ${record.result === 'Win' ? 'text-[#10B981]' : record.result === 'Loss' ? 'text-[#EF4444]' : record.result === 'Open' ? 'text-[#d4b35f]' : 'text-gray-400'}`}>
+                          {record.result === 'Open' ? 'Em Aberto' : record.result === 'Breakeven' ? '0x0' : record.result}
                         </span>
                       </div>
+
+                      {isOpen && (
+                        <div className="mt-1 mb-2 pt-2 border-t border-border/50 flex flex-wrap items-center justify-between gap-2">
+                          {closingId === record.id ? (
+                            <div className="flex flex-wrap items-center gap-2 w-full">
+                              <select
+                                value={closingResultInput}
+                                onChange={(e) => {
+                                  const val = e.target.value as 'Win' | 'Loss' | 'Breakeven';
+                                  setClosingResultInput(val);
+                                  if (val === 'Win' && record.suggestedWinPnl !== undefined) {
+                                    setClosingPnlInput(String(record.suggestedWinPnl));
+                                  } else if (val === 'Loss' && record.suggestedLossPnl !== undefined) {
+                                    setClosingPnlInput(String(record.suggestedLossPnl));
+                                  } else if (val === 'Breakeven') {
+                                    setClosingPnlInput('0');
+                                  }
+                                }}
+                                className="bg-surface border border-border rounded px-2 py-1 text-xs text-white outline-none focus:border-accent"
+                              >
+                                <option value="Win">Win</option>
+                                <option value="Loss">Loss</option>
+                                <option value="Breakeven">0x0</option>
+                              </select>
+                              <input
+                                type="number"
+                                step="0.01"
+                                value={closingPnlInput}
+                                onChange={(e) => setClosingPnlInput(e.target.value)}
+                                placeholder="PNL (USDT)"
+                                className="bg-surface border border-border rounded px-2 py-1 text-xs font-mono text-white w-28 outline-none focus:border-accent"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmFinalize(record.id)}
+                                className="px-2.5 py-1 rounded bg-[#10B981] text-[#050505] text-xs font-bold hover:opacity-90 cursor-pointer"
+                              >
+                                Confirmar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setClosingId(null)}
+                                className="px-2 py-1 rounded bg-surface border border-border text-xs text-text-dim hover:text-white cursor-pointer"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <span className="text-[11px] text-text-dim">Finalizar resultado:</span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openFinalizeRow(record, 'Win')}
+                                  className="px-2.5 py-1 rounded bg-[#10B981]/15 border border-[#10B981]/40 text-[#10B981] text-xs font-semibold hover:bg-[#10B981]/25 cursor-pointer"
+                                >
+                                  Win
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openFinalizeRow(record, 'Loss')}
+                                  className="px-2.5 py-1 rounded bg-[#EF4444]/15 border border-[#EF4444]/40 text-[#EF4444] text-xs font-semibold hover:bg-[#EF4444]/25 cursor-pointer"
+                                >
+                                  Loss
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openFinalizeRow(record, 'Breakeven')}
+                                  className="px-2.5 py-1 rounded bg-surface border border-border text-text-dim hover:text-white text-xs font-semibold cursor-pointer"
+                                >
+                                  0x0
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
                       
                       {record.notes && (
                         <div className="text-sm text-text-dim bg-surface p-2 rounded border border-border mt-1">

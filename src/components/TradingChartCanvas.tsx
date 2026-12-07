@@ -241,6 +241,37 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
       startPriceMax: 100,
     });
 
+    const pinchRef = useRef<{
+      active: boolean;
+      startDist: number;
+      startMidX: number;
+      startBarSpacing: number;
+      startRightOffset: number;
+      anchorIndex: number;
+    }>({
+      active: false,
+      startDist: 0,
+      startMidX: 0,
+      startBarSpacing: 7.5,
+      startRightOffset: 38,
+      anchorIndex: 0,
+    });
+    const lastTouchTimeRef = useRef(0);
+    const lastTapRef = useRef<{ time: number; x: number; y: number }>({ time: 0, x: 0, y: 0 });
+    const touchStartPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+    const longPressTimerRef = useRef<number | null>(null);
+
+    const clearLongPress = useCallback(() => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    }, []);
+
+    useEffect(() => {
+      return () => clearLongPress();
+    }, [clearLongPress]);
+
     // Clear drawings only when symbol changes
     const prevSymbolRef = useRef(symbol);
     useEffect(() => {
@@ -699,13 +730,9 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
       [size.width, size.height]
     );
 
-    const handleMouseDown = useCallback(
-      (e: React.MouseEvent<HTMLCanvasElement>) => {
-        if (e.button !== 0) return;
+    const startPointerAt = useCallback(
+      (x: number, y: number, shiftKey: boolean) => {
         setContextMenu(null);
-        const rect = e.currentTarget.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
 
         if (y > timeAxisTop) return;
 
@@ -747,7 +774,7 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
         }
 
         // Ruler / Measure tool (via toolbar OR Shift+Click shortcut)
-        if (activeTool === 'measure' || (e.shiftKey && activeTool === 'select')) {
+        if (activeTool === 'measure' || (shiftKey && activeTool === 'select')) {
           const pt = snapPoint(x, y);
           if (!measurement || measurement.locked) {
             setMeasurement({ start: pt, end: pt, locked: false });
@@ -945,11 +972,18 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
       ]
     );
 
-    const handleMouseMove = useCallback(
+    const handleMouseDown = useCallback(
       (e: React.MouseEvent<HTMLCanvasElement>) => {
+        if (Date.now() - lastTouchTimeRef.current < 500) return;
+        if (e.button !== 0) return;
         const rect = e.currentTarget.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
+        startPointerAt(e.clientX - rect.left, e.clientY - rect.top, e.shiftKey);
+      },
+      [startPointerAt]
+    );
+
+    const movePointerAt = useCallback(
+      (x: number, y: number) => {
         const { min, max } = getPriceBounds();
 
         const barIndex = Math.round(xToIndex(x));
@@ -1199,7 +1233,16 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
       ]
     );
 
-    const handleMouseUp = useCallback(() => {
+    const handleMouseMove = useCallback(
+      (e: React.MouseEvent<HTMLCanvasElement>) => {
+        if (Date.now() - lastTouchTimeRef.current < 500) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        movePointerAt(e.clientX - rect.left, e.clientY - rect.top);
+      },
+      [movePointerAt]
+    );
+
+    const finishPointer = useCallback(() => {
       if (dragRef.current.mode === 'brush' && draftDrawing) {
         if (draftDrawing.points.length > 1) {
           commitDrawings([...drawings, draftDrawing]);
@@ -1221,8 +1264,205 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
       dragRef.current.rectOrigBounds = undefined;
     }, [commitDrawings, draftDrawing, drawings]);
 
+    const handleMouseUp = useCallback(() => {
+      if (Date.now() - lastTouchTimeRef.current < 500) return;
+      finishPointer();
+    }, [finishPointer]);
+
+    const handleTouchStart = useCallback(
+      (e: React.TouchEvent<HTMLCanvasElement>) => {
+        lastTouchTimeRef.current = Date.now();
+        clearLongPress();
+        const rect = e.currentTarget.getBoundingClientRect();
+
+        if (e.touches.length >= 2) {
+          finishPointer();
+          setContextMenu(null);
+          const t1 = e.touches[0];
+          const t2 = e.touches[1];
+          const x1 = t1.clientX - rect.left;
+          const y1 = t1.clientY - rect.top;
+          const x2 = t2.clientX - rect.left;
+          const y2 = t2.clientY - rect.top;
+          const dist = Math.max(10, Math.hypot(x2 - x1, y2 - y1));
+          const midX = (x1 + x2) / 2;
+          pinchRef.current = {
+            active: true,
+            startDist: dist,
+            startMidX: midX,
+            startBarSpacing: view.barSpacing,
+            startRightOffset: view.rightOffset,
+            anchorIndex: xToIndex(midX),
+          };
+          return;
+        }
+
+        if (e.touches.length === 1) {
+          pinchRef.current.active = false;
+          const t = e.touches[0];
+          const x = t.clientX - rect.left;
+          const y = t.clientY - rect.top;
+          touchStartPosRef.current = { x, y };
+
+          const now = Date.now();
+          const prevTap = lastTapRef.current;
+          const isDoubleTap =
+            now - prevTap.time < 320 && Math.hypot(x - prevTap.x, y - prevTap.y) < 32;
+
+          if (isDoubleTap) {
+            lastTapRef.current = { time: 0, x: 0, y: 0 };
+            if (x > chartWidth) {
+              setView((prev) => ({ ...prev, autoPrice: true }));
+              return;
+            }
+            if (activeTool === 'select' && !replayPickMode && !findDrawingAt(x, y)) {
+              handleResetView();
+              return;
+            }
+          } else {
+            lastTapRef.current = { time: now, x, y };
+          }
+
+          if (activeTool === 'select' && !replayPickMode && y <= timeAxisTop) {
+            longPressTimerRef.current = window.setTimeout(() => {
+              if (!pinchRef.current.active) {
+                dragRef.current.mode = null;
+                const menuW = 186;
+                const menuH = 88;
+                setContextMenu({
+                  x: Math.max(8, Math.min(size.width - menuW - 8, x)),
+                  y: Math.max(8, Math.min(size.height - menuH - 8, y)),
+                });
+              }
+            }, 550);
+          }
+
+          const { min, max } = getPriceBounds();
+          setHoverState({
+            x,
+            y,
+            barIndex: Math.round(xToIndex(x)),
+            price: yToPrice(y, min, max),
+            inside: x >= 0 && x <= chartWidth && y >= 0 && y <= timeAxisTop,
+          });
+          startPointerAt(x, y, false);
+        }
+      },
+      [
+        activeTool,
+        chartWidth,
+        clearLongPress,
+        findDrawingAt,
+        finishPointer,
+        getPriceBounds,
+        handleResetView,
+        replayPickMode,
+        size.height,
+        size.width,
+        startPointerAt,
+        timeAxisTop,
+        view.barSpacing,
+        view.rightOffset,
+        xToIndex,
+        yToPrice,
+      ]
+    );
+
+    const handleTouchMove = useCallback(
+      (e: React.TouchEvent<HTMLCanvasElement>) => {
+        lastTouchTimeRef.current = Date.now();
+        const rect = e.currentTarget.getBoundingClientRect();
+
+        if (e.touches.length >= 2) {
+          clearLongPress();
+          const t1 = e.touches[0];
+          const t2 = e.touches[1];
+          const x1 = t1.clientX - rect.left;
+          const y1 = t1.clientY - rect.top;
+          const x2 = t2.clientX - rect.left;
+          const y2 = t2.clientY - rect.top;
+          const dist = Math.max(10, Math.hypot(x2 - x1, y2 - y1));
+          const midX = (x1 + x2) / 2;
+
+          if (!pinchRef.current.active) {
+            finishPointer();
+            pinchRef.current = {
+              active: true,
+              startDist: dist,
+              startMidX: midX,
+              startBarSpacing: view.barSpacing,
+              startRightOffset: view.rightOffset,
+              anchorIndex: xToIndex(midX),
+            };
+            return;
+          }
+
+          const scale = dist / pinchRef.current.startDist;
+          const nextSpacing = Math.max(2.5, Math.min(48, pinchRef.current.startBarSpacing * scale));
+          const lastIndex = Math.max(0, candles.length - 1);
+          const nextRightOffset = Math.max(
+            -candles.length + 12,
+            Math.min(180, pinchRef.current.anchorIndex - lastIndex + (chartWidth - midX) / nextSpacing)
+          );
+
+          setView((prev) => ({
+            ...prev,
+            barSpacing: nextSpacing,
+            rightOffset: nextRightOffset,
+          }));
+          return;
+        }
+
+        if (e.touches.length === 1 && !pinchRef.current.active) {
+          const t = e.touches[0];
+          const x = t.clientX - rect.left;
+          const y = t.clientY - rect.top;
+          if (
+            Math.hypot(x - touchStartPosRef.current.x, y - touchStartPosRef.current.y) > 10
+          ) {
+            clearLongPress();
+          }
+          movePointerAt(x, y);
+        }
+      },
+      [
+        candles.length,
+        chartWidth,
+        clearLongPress,
+        finishPointer,
+        movePointerAt,
+        view.barSpacing,
+        view.rightOffset,
+        xToIndex,
+      ]
+    );
+
+    const handleTouchEnd = useCallback(
+      (e: React.TouchEvent<HTMLCanvasElement>) => {
+        lastTouchTimeRef.current = Date.now();
+        clearLongPress();
+
+        if (pinchRef.current.active) {
+          if (e.touches.length < 2) {
+            pinchRef.current.active = false;
+            dragRef.current.mode = null;
+          }
+          return;
+        }
+
+        if (e.touches.length === 0) {
+          finishPointer();
+          if (!draftDrawing && (!measurement || measurement.locked)) {
+            setHoverState((s) => ({ ...s, inside: false }));
+          }
+        }
+      },
+      [clearLongPress, draftDrawing, finishPointer, measurement]
+    );
+
     const handleDoubleClick = useCallback(
       (e: React.MouseEvent<HTMLCanvasElement>) => {
+        if (Date.now() - lastTouchTimeRef.current < 500) return;
         const rect = e.currentTarget.getBoundingClientRect();
         const x = e.clientX - rect.left;
         if (x > chartWidth) {
@@ -2517,13 +2757,17 @@ export const TradingChartCanvas = forwardRef<TradingChartHandle, TradingChartCan
               onMouseDown={handleMouseDown}
               onMouseMove={handleMouseMove}
               onMouseUp={handleMouseUp}
+              onTouchStart={handleTouchStart}
+              onTouchMove={handleTouchMove}
+              onTouchEnd={handleTouchEnd}
+              onTouchCancel={handleTouchEnd}
               onContextMenu={handleContextMenu}
               onMouseLeave={() => {
                 handleMouseUp();
                 setHoverState((s) => ({ ...s, inside: false }));
               }}
               onDoubleClick={handleDoubleClick}
-              className={`absolute inset-0 block w-full h-full ${
+              className={`absolute inset-0 block w-full h-full touch-none ${
                 replayPickMode
                   ? 'cursor-col-resize'
                   : activeTool !== 'select' || (measurement && !measurement.locked)

@@ -858,12 +858,130 @@ function mapBinanceKlines(raw: any[]): Candle[] {
     .filter((c) => Number.isFinite(c.open) && Number.isFinite(c.close));
 }
 
-async function fetchBinanceChartCandles(symbol: string, interval: string, limit: number): Promise<Candle[]> {
-  const res = await axios.get('https://data-api.binance.vision/api/v3/klines', {
-    params: { symbol, interval, limit },
-    timeout: 8000,
+const BINANCE_KLINE_HOSTS = [
+  'https://data-api.binance.vision/api/v3/klines',
+  'https://api1.binance.com/api/v3/klines',
+  'https://api2.binance.com/api/v3/klines',
+  'https://api3.binance.com/api/v3/klines',
+  'https://api.binance.com/api/v3/klines',
+];
+
+const OKX_INTERVAL_MAP: Record<string, string> = {
+  '1m': '1m',
+  '5m': '5m',
+  '15m': '15m',
+  '30m': '30m',
+  '1h': '1H',
+  '4h': '4H',
+  '1d': '1D',
+};
+
+const KUCOIN_INTERVAL_MAP: Record<string, string> = {
+  '1m': '1min',
+  '5m': '5min',
+  '15m': '15min',
+  '30m': '30min',
+  '1h': '1hour',
+  '4h': '4hour',
+  '1d': '1day',
+};
+
+async function fetchOkxChartCandles(symbol: string, interval: string, limit: number): Promise<Candle[]> {
+  const base = symbol.replace(/USDT$/i, '');
+  const instId = `${base}-USDT`;
+  const bar = OKX_INTERVAL_MAP[interval] || '1H';
+  const res = await axios.get('https://www.okx.com/api/v5/market/candles', {
+    params: { instId, bar, limit: Math.min(300, limit) },
+    timeout: 7000,
   });
-  return mapBinanceKlines(res.data);
+  const rows = res.data?.data;
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  return rows
+    .slice()
+    .reverse()
+    .map((k: any) => ({
+      time: Math.floor(Number(k[0]) / 1000),
+      open: parseFloat(k[1]),
+      high: parseFloat(k[2]),
+      low: parseFloat(k[3]),
+      close: parseFloat(k[4]),
+      volume: parseFloat(k[5]),
+    }))
+    .filter((c: Candle) => Number.isFinite(c.open) && Number.isFinite(c.close));
+}
+
+async function fetchKucoinChartCandles(symbol: string, interval: string, limit: number): Promise<Candle[]> {
+  const base = symbol.replace(/USDT$/i, '');
+  const kcSymbol = `${base}-USDT`;
+  const type = KUCOIN_INTERVAL_MAP[interval] || '1hour';
+  const res = await axios.get('https://api.kucoin.com/api/v1/market/candles', {
+    params: { symbol: kcSymbol, type },
+    timeout: 7000,
+  });
+  const rows = res.data?.data;
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  return rows
+    .slice(0, limit)
+    .reverse()
+    .map((k: any) => ({
+      time: Math.floor(Number(k[0])),
+      open: parseFloat(k[1]),
+      close: parseFloat(k[2]),
+      high: parseFloat(k[3]),
+      low: parseFloat(k[4]),
+      volume: parseFloat(k[5]),
+    }))
+    .filter((c: Candle) => Number.isFinite(c.open) && Number.isFinite(c.close));
+}
+
+let binanceBlockedUntil = 0;
+
+async function fetchBinanceChartCandles(symbol: string, interval: string, limit: number): Promise<Candle[]> {
+  let lastError: any = null;
+
+  if (Date.now() >= binanceBlockedUntil) {
+    let geoOrRateBlockedCount = 0;
+    for (const host of BINANCE_KLINE_HOSTS) {
+      try {
+        const res = await axios.get(host, {
+          params: { symbol, interval, limit },
+          timeout: 5500,
+        });
+        const candles = mapBinanceKlines(res.data);
+        if (candles.length > 0) return candles;
+      } catch (err: any) {
+        lastError = err;
+        const status = err?.response?.status;
+        if (status === 400) {
+          // Invalid symbol on Binance — skip remaining Binance mirrors and try other exchanges
+          break;
+        }
+        if (status === 451 || status === 429 || status === 418 || status === 403) {
+          geoOrRateBlockedCount += 1;
+        }
+      }
+    }
+    if (geoOrRateBlockedCount >= BINANCE_KLINE_HOSTS.length) {
+      // Cool down Binance calls briefly on this server IP so fallbacks answer immediately
+      binanceBlockedUntil = Date.now() + 60_000;
+    }
+  }
+
+  try {
+    const okxCandles = await fetchOkxChartCandles(symbol, interval, limit);
+    if (okxCandles.length > 0) return okxCandles;
+  } catch (err: any) {
+    lastError = err;
+  }
+
+  try {
+    const kcCandles = await fetchKucoinChartCandles(symbol, interval, limit);
+    if (kcCandles.length > 0) return kcCandles;
+  } catch (err: any) {
+    lastError = err;
+  }
+
+  throw lastError || new Error(`Sem dados de velas para ${symbol}`);
 }
 
 app.get('/api/chart/klines', async (req, res) => {
@@ -958,6 +1076,9 @@ app.get('/api/chart/scanner', async (req, res) => {
               htfBadge: analysis.htfBadge,
               stopPercent: analysis.stopPercent,
               riskReward: analysis.riskReward,
+              suggestedEntry: analysis.suggestedEntry,
+              suggestedStop: analysis.suggestedStop,
+              suggestedTarget: analysis.suggestedTarget,
             };
           } catch {
             return null;

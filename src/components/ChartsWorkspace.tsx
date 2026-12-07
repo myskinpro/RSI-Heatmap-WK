@@ -47,6 +47,9 @@ interface ScannerItem {
   htfBadge: string;
   stopPercent: number;
   riskReward: number;
+  suggestedEntry?: number;
+  suggestedStop?: number;
+  suggestedTarget?: number;
 }
 
 interface ChartsWorkspaceProps {
@@ -104,14 +107,62 @@ function mapIntervalToJournalTf(interval: string): string {
     case '30m':
       return 'M30';
     case '1h':
-      return 'H1';
+      return '1H';
     case '4h':
-      return 'H4';
+      return '4H';
     case '1d':
-      return 'D1';
+      return '1D';
     default:
-      return 'H1';
+      return '1H';
   }
+}
+
+function getLocalIsoDateTime(): string {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 16);
+}
+
+const DIRECT_BINANCE_KLINE_HOSTS = [
+  'https://data-api.binance.vision/api/v3/klines',
+  'https://api.binance.com/api/v3/klines',
+];
+
+async function fetchDirectBinanceCandles(
+  symbol: string,
+  interval: string,
+  limit: number
+): Promise<Candle[]> {
+  for (const host of DIRECT_BINANCE_KLINE_HOSTS) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 7000);
+    try {
+      const url = `${host}?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`;
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) {
+        if (res.status === 400) return [];
+        continue;
+      }
+      const raw = await res.json();
+      if (!Array.isArray(raw) || raw.length === 0) continue;
+      const mapped: Candle[] = raw
+        .map((k: any) => ({
+          time: Math.floor(Number(k[0]) / 1000),
+          open: parseFloat(k[1]),
+          high: parseFloat(k[2]),
+          low: parseFloat(k[3]),
+          close: parseFloat(k[4]),
+          volume: parseFloat(k[5]),
+        }))
+        .filter((c: Candle) => Number.isFinite(c.open) && Number.isFinite(c.close));
+      if (mapped.length > 0) return mapped;
+    } catch {
+      // try next mirror
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+  return [];
 }
 
 export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJournal }) => {
@@ -153,10 +204,18 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
   const [scannerMinScore, setScannerMinScore] = useState<0 | 75>(0);
   const [scannerOnlyEntryZone, setScannerOnlyEntryZone] = useState(false);
 
-  // Entry Zone touch alert (sound + toast)
+  // Entry Zone touch alert (sound + toast + automatic journal logging)
   const [entrySoundEnabled, setEntrySoundEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('smcEntryZoneSoundAlert');
+      return saved !== null ? saved === 'true' : true;
+    } catch {
+      return true;
+    }
+  });
+  const [autoJournalEnabled, setAutoJournalEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('smcAutoJournalEnabled');
       return saved !== null ? saved === 'true' : true;
     } catch {
       return true;
@@ -166,8 +225,10 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     symbol: string;
     direction: 'BUY' | 'SELL';
     price: number;
+    autoSaved?: boolean;
   } | null>(null);
   const entrySoundEnabledRef = useRef(entrySoundEnabled);
+  const autoJournalEnabledRef = useRef(autoJournalEnabled);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const prevInEntryZoneRef = useRef<Set<string>>(new Set());
   const entryZoneSeededRef = useRef(false);
@@ -181,6 +242,15 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
       // ignore
     }
   }, [entrySoundEnabled]);
+
+  useEffect(() => {
+    autoJournalEnabledRef.current = autoJournalEnabled;
+    try {
+      localStorage.setItem('smcAutoJournalEnabled', String(autoJournalEnabled));
+    } catch {
+      // ignore
+    }
+  }, [autoJournalEnabled]);
 
   const getAudioContext = useCallback((): AudioContext | null => {
     if (typeof window === 'undefined') return null;
@@ -349,7 +419,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     }
   }, [accountSize, accountCurrency, riskPerTradePct]);
 
-  // Fetch chart candles (initial history load from server)
+  // Fetch chart candles (direct browser fetch from Binance CORS API first, backend fallback second)
   const activeRequestRef = useRef(0);
   const fetchCandles = useCallback(
     async (sym: string, tf: string, silent = false) => {
@@ -359,15 +429,32 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
         setChartError(null);
       }
       try {
+        const { htfInterval } = getHtfConfig(tf);
+        const [directCandles, directHtf] = await Promise.all([
+          fetchDirectBinanceCandles(sym, tf, 260),
+          fetchDirectBinanceCandles(sym, htfInterval, 60).catch(() => [] as Candle[]),
+        ]);
+        if (reqId !== activeRequestRef.current) return;
+
+        if (directCandles.length > 0) {
+          setCandles(directCandles);
+          setHtfCandles(directHtf);
+          setChartError(null);
+          return;
+        }
+
+        // Fallback to backend proxy (includes Binance mirrors + OKX + KuCoin fallbacks)
         const res = await axios.get('/api/chart/klines', {
           params: { symbol: sym, interval: tf, limit: 260 },
           timeout: 15000,
         });
         if (reqId !== activeRequestRef.current) return;
-        if (res.data && Array.isArray(res.data.candles)) {
+        if (res.data && Array.isArray(res.data.candles) && res.data.candles.length > 0) {
           setCandles(res.data.candles);
           setHtfCandles(Array.isArray(res.data.htfCandles) ? res.data.htfCandles : []);
           setChartError(null);
+        } else if (!silent) {
+          setChartError('Não foi possível carregar este par.');
         }
       } catch (err: any) {
         if (reqId !== activeRequestRef.current) return;
@@ -381,22 +468,91 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
     []
   );
 
-  // Fetch scanner items (respecting custom Fibonacci entry levels)
+  // Fetch scanner items (direct browser scan first to save Render.com quota, backend fallback second)
+  const activeScannerReqRef = useRef(0);
   const fetchScanner = useCallback(
     async (tf: string, silent = false) => {
+      const reqId = ++activeScannerReqRef.current;
       if (!silent) setScannerLoading(true);
       try {
+        const { htfInterval, htfLabel } = getHtfConfig(tf);
+        const items: ScannerItem[] = [];
+        const batchSize = 7;
+
+        for (let i = 0; i < DEFAULT_PAIRS.length; i += batchSize) {
+          if (reqId !== activeScannerReqRef.current) return;
+          const batch = DEFAULT_PAIRS.slice(i, i + batchSize);
+          const batchResults = await Promise.all(
+            batch.map(async (pair): Promise<ScannerItem | null> => {
+              try {
+                const [pairCandles, pairHtf] = await Promise.all([
+                  fetchDirectBinanceCandles(pair.symbol, tf, 150),
+                  fetchDirectBinanceCandles(pair.symbol, htfInterval, 40).catch(() => [] as Candle[]),
+                ]);
+                if (pairCandles.length < 25) return null;
+
+                const smc = analyzeSMC(pairCandles, pairHtf, htfLabel, fibLevel1, fibLevel2);
+                const latest = pairCandles[pairCandles.length - 1];
+                const prev = pairCandles[Math.max(0, pairCandles.length - 2)];
+                const changePct =
+                  prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0;
+
+                return {
+                  symbol: pair.symbol,
+                  base: pair.base,
+                  name: pair.name,
+                  price: latest.close,
+                  changePct: Number(changePct.toFixed(2)),
+                  direction: smc.direction,
+                  score: smc.score,
+                  pocAligned: smc.checklist.pocAligned,
+                  inEntryZone: smc.inEntryZone,
+                  htfZone: smc.htfZone,
+                  htfBadge: smc.htfBadge,
+                  stopPercent: smc.stopPercent,
+                  riskReward: smc.riskReward,
+                  suggestedEntry: smc.suggestedEntry,
+                  suggestedStop: smc.suggestedStop,
+                  suggestedTarget: smc.suggestedTarget,
+                };
+              } catch {
+                return null;
+              }
+            })
+          );
+          for (const item of batchResults) {
+            if (item) items.push(item);
+          }
+        }
+
+        if (reqId !== activeScannerReqRef.current) return;
+
+        if (items.length >= 3) {
+          items.sort((a, b) => {
+            if (Boolean(a.inEntryZone) !== Boolean(b.inEntryZone)) {
+              return a.inEntryZone ? -1 : 1;
+            }
+            if (b.score !== a.score) return b.score - a.score;
+            if (a.pocAligned !== b.pocAligned) return a.pocAligned ? -1 : 1;
+            return a.symbol.localeCompare(b.symbol);
+          });
+          setScannerItems(items);
+          return;
+        }
+
+        // Fallback to backend scanner if direct browser requests were blocked
         const res = await axios.get('/api/chart/scanner', {
           params: { interval: tf, fib1: fibLevel1, fib2: fibLevel2 },
           timeout: 25000,
         });
+        if (reqId !== activeScannerReqRef.current) return;
         if (res.data && Array.isArray(res.data.items)) {
           setScannerItems(res.data.items);
         }
       } catch (err) {
         console.error('Scanner fetch error:', err);
       } finally {
-        if (!silent) setScannerLoading(false);
+        if (!silent && reqId === activeScannerReqRef.current) setScannerLoading(false);
       }
     },
     [fibLevel1, fibLevel2]
@@ -749,21 +905,131 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
             score: analysis.score,
             pocAligned: analysis.checklist.pocAligned,
             inEntryZone: analysis.inEntryZone,
+            stopPercent: analysis.stopPercent,
+            riskReward: analysis.riskReward,
+            suggestedEntry: analysis.suggestedEntry,
+            suggestedStop: analysis.suggestedStop,
+            suggestedTarget: analysis.suggestedTarget,
           }
         : item
     );
   }, [scannerItems, symbol, replayActive, candles.length, latestPrice, analysis]);
 
-  // Trigger soft audio + toast alert when any coin newly touches the Entry Zone
+  // Automatically record Entry Zone alerted trades into Trade Journal (with smart deduplication)
+  const autoLogEntryZoneTrades = useCallback(
+    (zoneItems: ScannerItem[]): Set<string> => {
+      const loggedSymbols = new Set<string>();
+      if (!autoJournalEnabledRef.current || zoneItems.length === 0) return loggedSymbols;
+
+      try {
+        const now = Date.now();
+        const savedRecordsRaw = localStorage.getItem('tradeJournalRecords');
+        const existingRecords: any[] = savedRecordsRaw ? JSON.parse(savedRecordsRaw) : [];
+
+        const savedKeysRaw = localStorage.getItem('smcAutoJournalKeys');
+        const loggedKeys: Record<string, number> = savedKeysRaw ? JSON.parse(savedKeysRaw) : {};
+
+        // Prune keys older than 24h
+        for (const k of Object.keys(loggedKeys)) {
+          if (now - loggedKeys[k] > 24 * 60 * 60 * 1000) {
+            delete loggedKeys[k];
+          }
+        }
+
+        const existingAlertKeys = new Set<string>(
+          existingRecords.map((r) => r?.autoAlertKey).filter(Boolean)
+        );
+        const newRecords: any[] = [];
+        const localDateTime = getLocalIsoDateTime();
+        const tfLabel = mapIntervalToJournalTf(interval);
+        const cooldownMs = 2 * 60 * 60 * 1000; // Avoid duplicate logs on same pair/tf/direction within 2h
+
+        for (const item of zoneItems) {
+          const entry = item.suggestedEntry && item.suggestedEntry > 0 ? item.suggestedEntry : item.price;
+          const stop = item.suggestedStop && item.suggestedStop > 0 ? item.suggestedStop : 0;
+          const target = item.suggestedTarget && item.suggestedTarget > 0 ? item.suggestedTarget : 0;
+          const setupKey = `${item.symbol}|${interval}|${item.direction}|${formatChartPrice(entry)}|${formatChartPrice(stop)}`;
+          const cooldownKey = `cd|${item.symbol}|${interval}|${item.direction}`;
+
+          if (
+            existingAlertKeys.has(setupKey) ||
+            loggedKeys[setupKey] ||
+            (loggedKeys[cooldownKey] && now - loggedKeys[cooldownKey] < cooldownMs)
+          ) {
+            continue;
+          }
+
+          const stopPct = Math.max(0.15, item.stopPercent || 1);
+          const rr = item.riskReward > 0 ? item.riskReward : 2;
+          const notional = riskUsdt / (stopPct / 100);
+          const units = entry > 0 ? notional / entry : 0;
+          const suggestedWinPnl = Number((riskUsdt * rr).toFixed(2));
+          const suggestedLossPnl = Number((-riskUsdt).toFixed(2));
+
+          const noteParts = [
+            `🎯 Alerta Auto (Zona de Entrada)`,
+            `Score ${item.score}/100${item.pocAligned ? ' + POC' : ''}`,
+            item.htfBadge,
+            `Preço: ${formatChartPrice(item.price)}`,
+            `Entrada: ${formatChartPrice(entry)}`,
+            stop > 0 ? `Stop: ${formatChartPrice(stop)} (${stopPct.toFixed(2)}%)` : `Stop: ${stopPct.toFixed(2)}%`,
+            target > 0 ? `Alvo: ${formatChartPrice(target)}` : null,
+            units > 0 ? `Posição: ${units >= 1 ? units.toFixed(3) : units.toFixed(5)} ${item.base}` : null,
+            `Risco: ${riskUsdt} ${accountCurrency}`,
+          ].filter(Boolean);
+
+          newRecords.push({
+            id: `auto_${now}_${item.symbol}`,
+            date: localDateTime,
+            pair: item.symbol,
+            direction: item.direction === 'BUY' ? 'Long' : 'Short',
+            strategy: 'SMC Engine PRO',
+            timeframe: tfLabel,
+            riskReward: `${rr.toFixed(1)}x1`,
+            result: 'Open',
+            pnl: 0,
+            notes: noteParts.join(' | '),
+            autoLogged: true,
+            autoAlertKey: setupKey,
+            suggestedWinPnl,
+            suggestedLossPnl,
+          });
+
+          loggedKeys[setupKey] = now;
+          loggedKeys[cooldownKey] = now;
+          existingAlertKeys.add(setupKey);
+          loggedSymbols.add(item.symbol);
+        }
+
+        if (newRecords.length > 0) {
+          const updated = [...newRecords, ...existingRecords].sort(
+            (a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime()
+          );
+          localStorage.setItem('tradeJournalRecords', JSON.stringify(updated));
+          localStorage.setItem('smcAutoJournalKeys', JSON.stringify(loggedKeys));
+          window.dispatchEvent(new Event('tradeJournalUpdated'));
+        }
+      } catch (err) {
+        console.error('Auto journal logging error:', err);
+      }
+
+      return loggedSymbols;
+    },
+    [accountCurrency, interval, riskUsdt]
+  );
+
+  // Trigger soft audio + toast alert + auto-journal log when coins touch the Entry Zone
   useEffect(() => {
     if (liveScannerItems.length === 0) return;
 
     const currentInZone = new Set<string>();
+    const activeZoneItems: ScannerItem[] = [];
     let newlyTouched: ScannerItem | null = null;
 
     for (const item of liveScannerItems) {
       if (item.inEntryZone) {
         currentInZone.add(item.symbol);
+        activeZoneItems.push(item);
         if (
           entryZoneSeededRef.current &&
           !prevInEntryZoneRef.current.has(item.symbol) &&
@@ -774,9 +1040,28 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
       }
     }
 
+    const newlyLogged = autoLogEntryZoneTrades(activeZoneItems);
+
     prevInEntryZoneRef.current = currentInZone;
     if (!entryZoneSeededRef.current) {
       entryZoneSeededRef.current = true;
+      if (newlyLogged.size > 0) {
+        const firstLogged = activeZoneItems.find((i) => newlyLogged.has(i.symbol));
+        if (firstLogged) {
+          setEntryAlertToast({
+            symbol: firstLogged.symbol,
+            direction: firstLogged.direction,
+            price: firstLogged.price,
+            autoSaved: true,
+          });
+          if (entryToastTimerRef.current !== null) {
+            window.clearTimeout(entryToastTimerRef.current);
+          }
+          entryToastTimerRef.current = window.setTimeout(() => {
+            setEntryAlertToast(null);
+          }, 6500);
+        }
+      }
       return;
     }
 
@@ -788,6 +1073,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
         symbol: newlyTouched.symbol,
         direction: newlyTouched.direction,
         price: newlyTouched.price,
+        autoSaved: newlyLogged.has(newlyTouched.symbol),
       });
       if (entryToastTimerRef.current !== null) {
         window.clearTimeout(entryToastTimerRef.current);
@@ -796,7 +1082,7 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
         setEntryAlertToast(null);
       }, 6500);
     }
-  }, [liveScannerItems, playEntryZoneChime]);
+  }, [liveScannerItems, playEntryZoneChime, autoLogEntryZoneTrades]);
 
   useEffect(() => {
     return () => {
@@ -1189,7 +1475,12 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
             >
               {entryAlertToast.direction}
             </span>
-            <span className="font-sans text-text-main">tocou na Zona de Entrada</span>
+            <span className="font-sans text-text-main">
+              tocou na Zona de Entrada
+              {entryAlertToast.autoSaved && (
+                <span className="text-[#10b981] font-medium"> · Salvo no Diário</span>
+              )}
+            </span>
           </div>
           {entryAlertToast.symbol !== symbol && (
             <button
@@ -1201,6 +1492,18 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
               className="text-[#d4b35f] font-semibold hover:underline cursor-pointer ml-1"
             >
               Abrir
+            </button>
+          )}
+          {entryAlertToast.autoSaved && onNavigateToJournal && (
+            <button
+              type="button"
+              onClick={() => {
+                setEntryAlertToast(null);
+                onNavigateToJournal();
+              }}
+              className="text-[#10b981] font-semibold hover:underline cursor-pointer ml-1"
+            >
+              Diário
             </button>
           )}
           <button
@@ -1471,6 +1774,22 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
                   title="Filtrar apenas setups 75+"
                 >
                   75+
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAutoJournalEnabled((v) => !v)}
+                  title={
+                    autoJournalEnabled
+                      ? 'Registro automático no Diário (Zona de Entrada): ON (clique para desativar)'
+                      : 'Registro automático no Diário (Zona de Entrada): OFF (clique para ativar)'
+                  }
+                  className={`p-0.5 rounded transition-colors cursor-pointer ${
+                    autoJournalEnabled
+                      ? 'text-[#10b981] hover:text-[#34d399]'
+                      : 'text-text-dim/50 hover:text-white'
+                  }`}
+                >
+                  <BookOpen className="w-3 h-3" />
                 </button>
                 <button
                   type="button"
