@@ -174,8 +174,39 @@ export const ChartsWorkspace: React.FC<ChartsWorkspaceProps> = ({ onNavigateToJo
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<TradingChartHandle | null>(null);
 
-  const [symbol, setSymbol] = useState('BTCUSDT');
-  const [interval, setIntervalTf] = useState<string>('1h');
+  const [symbol, setSymbol] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('smcChartSymbol');
+      return saved && saved.trim().length >= 3 ? saved.trim().toUpperCase() : 'BTCUSDT';
+    } catch {
+      return 'BTCUSDT';
+    }
+  });
+  const [interval, setIntervalTf] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('smcChartInterval');
+      return saved && (TIMEFRAMES as readonly string[]).includes(saved) ? saved : '1h';
+    } catch {
+      return '1h';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('smcChartSymbol', symbol);
+    } catch {
+      // ignore
+    }
+  }, [symbol]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('smcChartInterval', interval);
+    } catch {
+      // ignore
+    }
+  }, [interval]);
+
   const [candles, setCandles] = useState<Candle[]>([]);
   const [htfCandles, setHtfCandles] = useState<Candle[]>([]);
   const [chartLoading, setChartLoading] = useState(true);
